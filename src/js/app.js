@@ -77,6 +77,29 @@ function getDisplayNameFromParticipants(participants) {
 	return displayName;
 }
 
+function messageDisplayName(msg) {
+	var displayName = msg.isFromMe ? "You" : demoMode ? msg.displayName : "";
+	if (displayName == "") {
+		return getDisplayNameFromParticipants([msg.handle]);
+	}
+
+	return displayName;
+}
+
+function messageBodyText(msg) {
+	var text = msg.text != null ? msg.text : "";
+
+	if (text == "") {
+		if (msg.isAudioMessage) {
+			text = "<Audio Message>";
+		} else if (msg.attachments[0]) {
+			text = "<" + msg.attachments.length + " Attachment(s)>";
+		}
+	}
+
+	return text;
+}
+
 var monthMap = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 var dayOfWeekMap = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 function getTimestampText(stampEpochTime) {
@@ -201,6 +224,12 @@ var msgSentCard = new UI.Card({
 	style: "small"
 });
 
+var reactionSentCard = new UI.Card({
+	title: "BlueBubbles",
+	subtitle: "Reaction sent!",
+	style: "small"
+});
+
 var errorCard = new UI.Card({
 	title: "BlueBubbles",
 	subtitle: "Error",
@@ -280,6 +309,100 @@ function sendMsg(chatGUID, chatName, msg) {
 			errorCard.show();
 
 			sendMsgCard.hide();
+		}
+	);
+}
+
+// Plain-language titles: Pebble's system fonts are a Latin-adjacent subset,
+// heart/thumb glyphs aren't guaranteed present and render as blank boxes.
+var REACTIONS = [
+	{title: "Love", value: "love"},
+	{title: "Like", value: "like"},
+	{title: "Dislike", value: "dislike"},
+	{title: "Laugh", value: "laugh"},
+	{title: "Emphasize", value: "emphasize"},
+	{title: "Question", value: "question"}
+];
+
+// Confirmed against a live server response (2026-07): associatedMessageType
+// on the wire is a string using the same vocabulary as the send endpoint's
+// "reaction" field ("love", "like", ...), with a "-" prefix for a removal --
+// not the numeric 2000-2005/3000-3005 codes IMCore uses internally for
+// on-disk storage.
+var REACTION_LABELS = {
+	"love": "Loved", "like": "Liked", "dislike": "Disliked",
+	"laugh": "Laughed", "emphasize": "Emphasized", "question": "Questioned"
+};
+
+function reactionLabelForType(associatedMessageType) {
+	var isRemoval = typeof associatedMessageType == "string" && associatedMessageType.charAt(0) == "-";
+	if (isRemoval) {
+		return null;
+	}
+	return REACTION_LABELS[associatedMessageType];
+}
+
+// associatedMessageGuid is part-prefixed ("p:0/<guid>") to address a
+// specific part of a multi-part message; msg.guid carries no such prefix,
+// so it has to be stripped before the two can be compared.
+function stripPartPrefix(guid) {
+	var slashIndex = guid.lastIndexOf("/");
+	return slashIndex == -1 ? guid : guid.substring(slashIndex + 1);
+}
+
+function showReactionPicker(chatGUID, chatName, targetMessageGuid) {
+	var reactionMenu = new UI.Menu({
+		sections: [{
+			items: REACTIONS
+		}]
+	});
+	reactionMenu.on("select", function(e) {
+		reactionMenu.hide();
+		sendReaction(chatGUID, chatName, targetMessageGuid, e.item.value);
+	});
+	reactionMenu.show();
+}
+
+function sendReaction(chatGUID, chatName, targetMessageGuid, reactionValue) {
+	console.log("Sending reaction to " + chatGUID + ": " + reactionValue);
+
+	ajax(
+		{
+			url: serverURL + "/api/v1/message/react?password=" + serverPassword,
+			method: "POST",
+			type: "json",
+			data: {
+				chatGuid: chatGUID,
+				selectedMessageGuid: targetMessageGuid,
+				reaction: reactionValue,
+				partIndex: 0
+			}
+		},
+		function(data) {
+			if (data.status == 200) {
+				console.log("Reaction sent");
+
+				mainMenuIsStale = true;
+				destroyChatWindow();
+				reactionSentCard.show();
+				setTimeout(function() {
+					showChatThread(chatGUID, chatName, 0);
+					reactionSentCard.hide();
+				}, 1000);
+			} else {
+				console.error("Couldn't send reaction: " + JSON.stringify(data));
+
+				errorCard.subtitle("Error: Couldn't send reaction");
+				errorCard.body(data.error.type + ": " + data.error.message);
+				errorCard.show();
+			}
+		},
+		function(data) {
+			console.error("Couldn't send reaction: " + JSON.stringify(data));
+
+			errorCard.subtitle("Error: Couldn't send reaction");
+			errorCard.body(data.error.type + ": " + data.error.message);
+			errorCard.show();
 		}
 	);
 }
@@ -390,12 +513,91 @@ function destroyChatWindow() {
 
 function showChatThread(chatGUID, chatName, offset) {
 	loadChatThread(chatGUID, offset, function(messages) {
+		// Reaction events arrive as their own entries in the same message
+		// list (associatedMessageGuid pointing at the reacted-to message),
+		// with a server-synthesized text -- pull them out before rendering
+		// instead of showing them as bogus extra bubbles. Since messages
+		// are sort=DESC, the first event seen per target guid is the most
+		// recent, so "most recent wins" falls out of the array order.
+		var reactionLabelsByGuid = {};
+		var reactionDecidedGuids = {};
+		var realMessages = [];
+		for (var mi = 0; mi < messages.length; mi++) {
+			var rawMsg = messages[mi];
+			if (rawMsg.associatedMessageGuid) {
+				var targetGuid = stripPartPrefix(rawMsg.associatedMessageGuid);
+				if (!reactionDecidedGuids[targetGuid]) {
+					reactionDecidedGuids[targetGuid] = true;
+					var label = reactionLabelForType(rawMsg.associatedMessageType);
+					if (label) {
+						reactionLabelsByGuid[targetGuid] = label;
+					}
+				}
+			} else {
+				realMessages.push(rawMsg);
+			}
+		}
+		messages = realMessages;
+
 		// TODO: There doesn't seem to be a way to destroy elements (at least implemented on the JS side)?
 		//if (!chatWindow) {
 		chatWindow = new UI.Window(chatWindowConfig);
 		chatWindow.on("click", "back", destroyChatWindow);
 		chatWindow.on("click", "select", function() {
 			doReply(chatGUID, chatName);
+		});
+		chatWindow.on("longClick", "select", function() {
+			if (messages.length === 0) {
+				return;
+			}
+			if (serverInfo["private_api"] != true) {
+				errorCard.subtitle("Error: Reactions need Private API");
+				errorCard.body("Enable the Private API on your BlueBubbles server to send tapback reactions.");
+				errorCard.show();
+				return;
+			}
+			// private_api is a server SETTING; helper_connected is whether the
+			// macOS Private API Helper is actually running right now. A 500
+			// from /message/react confirmed both need checking separately.
+			if (serverInfo["helper_connected"] != true) {
+				errorCard.subtitle("Error: Private API Helper offline");
+				errorCard.body("The Private API is enabled but the helper isn't connected on your Mac. Reactions can't send until it reconnects.");
+				errorCard.show();
+				return;
+			}
+
+			// Targeting step: pick which message to react to. Bubbles have
+			// no per-element selection of their own, so this reuses UI.Menu
+			// (up/down navigate freely here -- it isn't the scrollable
+			// chat window) as a lightweight message picker before the
+			// existing reaction-type picker.
+			var targetItems = [];
+			for (var ti = 0; ti < messages.length; ti++) {
+				var targetMsg = messages[ti];
+				var targetBodyText = messageBodyText(targetMsg);
+				if (targetBodyText == "") {
+					continue;
+				}
+				targetItems.push({
+					title: messageDisplayName(targetMsg).substring(0, 128),
+					subtitle: targetBodyText.substring(0, 128),
+					guid: targetMsg.guid
+				});
+			}
+			if (targetItems.length === 0) {
+				return;
+			}
+
+			var targetMenu = new UI.Menu({
+				sections: [{
+					items: targetItems
+				}]
+			});
+			targetMenu.on("select", function(e) {
+				targetMenu.hide();
+				showReactionPicker(chatGUID, chatName, e.item.guid);
+			});
+			targetMenu.show();
 		});
 
 		// TODO: Ideally we'd display things in chronological order (like in iMessage), but there doesn't seem to be a way to force the window to scroll (in this case to the bottom) from Pebble.js
@@ -406,22 +608,10 @@ function showChatThread(chatGUID, chatName, offset) {
 		// Run in reverse since we need to have the most recent messages at the top
 		for (var i = 0; i < messages.length; i++) {
 			var msg = messages[i];
-			var displayName = msg.isFromMe ? "You" : demoMode ? msg.displayName : "";
-			var text = msg.text != null ? msg.text : "";
-
-			if (text == "") {
-				if (msg.isAudioMessage) {
-					text = "<Audio Message>"
-				} else if (msg.attachments[0]) {
-					text = "<" + msg.attachments.length + " Attachment(s)>"
-				}
-			}
+			var displayName = messageDisplayName(msg);
+			var text = messageBodyText(msg);
 
 			if (text != "") {
-				if (displayName == "") {
-					displayName = getDisplayNameFromParticipants([msg.handle]);
-				}
-
 				// BUG: If strings are too long, it crashes the app
 				// 128 is arbitrary, just because it's not realistic we'll show more than it right now
 				displayName = displayName.substring(0, 128);
@@ -457,11 +647,20 @@ function showChatThread(chatGUID, chatName, offset) {
 				});
 				chatWindow.add(msgText);
 
+				var timestampStr = getTimestampText(msg.dateCreated);
+				var reactionLabel = reactionLabelsByGuid[msg.guid];
+				if (reactionLabel) {
+					// A reaction on a message from an older, not-yet-loaded
+					// page has nothing to attach to and is dropped above --
+					// only reactions on messages in this page ever render.
+					timestampStr += " - " + reactionLabel;
+				}
+
 				var timestampText = new UI.Text({
 					position: new Vector2(2, renderedMessagesCount * msgHeight + msgHeight - 24),
 					size: new Vector2(chatWindowSize.x - 4, 18),
 					font: "gothic-18",
-					text: getTimestampText(msg.dateCreated),
+					text: timestampStr,
 					textOverflow: "fill",
 					textAlign: Feature.round("right", "left"),
 					color: msg.isFromMe ? Feature.color("black", "white") : "black"
@@ -535,7 +734,7 @@ function loadContacts(callback) {
 							addressToContactMap[emailInfo.address] = contact;
 						}
 					}
-					
+
 				}
 
 				console.log("Loaded " + contacts.length + " contacts");
@@ -582,9 +781,16 @@ function loadChats(callback, offset) {
 			type: "json",
 			cache: false,
 			data: {
-				// BUG: BlueBubbles will not return chats according to sort order with any sort of limit/offset
-				//limit: 15,
-				//offset: offset,
+				// Without limit/offset, BlueBubbles returns up to 1000 chats
+				// per call (capped server-side) -- on an account with a large
+				// chat history that's an unrenderable multi-hundred-item menu,
+				// which is the actual cause of "stuck on Fetching Chats": the
+				// app isn't hung, it's trying to build a menu far too large
+				// for the watch. Confirmed against a live server (2026-07) that
+				// limit/offset now sort correctly; the "Load more..." item
+				// already wired below relies on this being paginated.
+				limit: 15,
+				offset: offset,
 				with: [
 					"lastmessage",
 					"participants",
@@ -602,7 +808,7 @@ function loadChats(callback, offset) {
 					var chat = chats[i];
 					var displayName = chat.displayName;
 					var lastMessage = chat.lastMessage != null && chat.lastMessage.text != null ? chat.lastMessage.text : "";
-	
+
 					if (lastMessage != "") {
 						if (displayName == "") {
 							displayName = getDisplayNameFromParticipants(chat.participants);
@@ -711,7 +917,7 @@ function loadMainMenuChats(offset) {
 				//doReply(e.item.guid, e.item.title);
 			}
 		});
-	
+
 		mainMenu.show();
 
 		if (offset > 0 || destroyedOldMenu) {
