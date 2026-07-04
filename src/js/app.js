@@ -582,9 +582,16 @@ function loadChats(callback, offset) {
 			type: "json",
 			cache: false,
 			data: {
-				// BUG: BlueBubbles will not return chats according to sort order with any sort of limit/offset
-				//limit: 15,
-				//offset: offset,
+				// Without limit/offset, BlueBubbles returns up to 1000 chats
+				// per call (capped server-side) -- on an account with a large
+				// chat history that's an unrenderable multi-hundred-item menu,
+				// which is the actual cause of "stuck on Fetching Chats": the
+				// app isn't hung, it's trying to build a menu far too large
+				// for the watch. Confirmed against a live server (2026-07) that
+				// limit/offset now sort correctly; the "Load more..." item
+				// already wired below relies on this being paginated.
+				limit: 15,
+				offset: offset,
 				with: [
 					"lastmessage",
 					"participants",
